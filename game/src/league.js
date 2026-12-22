@@ -11,13 +11,50 @@
 import { playDuel, flatRecords } from './engine.js';
 import { BUILTIN_BOTS } from './bots.js';
 
-export const LEAGUE_WIN_POINTS = 3;
-export const LEAGUE_DRAW_POINTS = 1;
+export const LEAGUE_WIN_POINTS = 3; // league points for a duel win
+export const LEAGUE_DRAW_POINTS = 1; // league points for a duel draw
 
 /** One league pairing: a duel between two bots on a fixed seed. */
 export function leaguePairing(botA, botB, seed) {
-  const log = playDuel(botA, botB, seed);
-  return { botA: botA.id, botB: botB.id, seed, log };
+  const duel = playDuel(botA, botB, seed);
+  return { botA: botA.id, botB: botB.id, seed, log: duel };
+}
+
+/** A fresh, empty league row for one bot. */
+function freshRow(bot) {
+  return {
+    id: bot.id, name: bot.name, color: bot.color,
+    played: 0, wins: 0, draws: 0, losses: 0,
+    points: 0, scoreFor: 0, scoreAgainst: 0, duels: [],
+  };
+}
+
+/** Fold one finished duel into the two rows, from each side's point of view. */
+function recordDuel(rowA, rowB, duel, seed) {
+  rowA.played++;
+  rowB.played++;
+  rowA.scoreFor += duel.totalA;
+  rowA.scoreAgainst += duel.totalB;
+  rowB.scoreFor += duel.totalB;
+  rowB.scoreAgainst += duel.totalA;
+  const resultA = duel.winner === 'A' ? 'W' : duel.winner === 'B' ? 'L' : 'D';
+  const resultB = duel.winner === 'B' ? 'W' : duel.winner === 'A' ? 'L' : 'D';
+  if (duel.winner === 'A') {
+    rowA.wins++;
+    rowB.losses++;
+    rowA.points += LEAGUE_WIN_POINTS;
+  } else if (duel.winner === 'B') {
+    rowB.wins++;
+    rowA.losses++;
+    rowB.points += LEAGUE_WIN_POINTS;
+  } else {
+    rowA.draws++;
+    rowB.draws++;
+    rowA.points += LEAGUE_DRAW_POINTS;
+    rowB.points += LEAGUE_DRAW_POINTS;
+  }
+  rowA.duels.push({ opp: rowB.id, seed, for: duel.totalA, against: duel.totalB, result: resultA });
+  rowB.duels.push({ opp: rowA.id, seed, for: duel.totalB, against: duel.totalA, result: resultB });
 }
 
 /**
@@ -26,30 +63,15 @@ export function leaguePairing(botA, botB, seed) {
  */
 export function runRoundRobin(bots = BUILTIN_BOTS, seedBase = 20261222) {
   const table = new Map();
-  for (const b of bots) {
-    table.set(b.id, {
-      id: b.id, name: b.name, color: b.color,
-      played: 0, wins: 0, draws: 0, losses: 0,
-      points: 0, scoreFor: 0, scoreAgainst: 0, duels: [],
-    });
-  }
+  for (const bot of bots) table.set(bot.id, freshRow(bot));
   let pairIndex = 0;
   for (let i = 0; i < bots.length; i++) {
     for (let j = i + 1; j < bots.length; j++) {
-      const a = bots[i];
-      const b = bots[j];
+      const first = bots[i];
+      const second = bots[j];
       const seed = seedBase + pairIndex++;
-      const { log } = leaguePairing(a, b, seed);
-      const rowA = table.get(a.id);
-      const rowB = table.get(b.id);
-      rowA.played++; rowB.played++;
-      rowA.scoreFor += log.totalA; rowA.scoreAgainst += log.totalB;
-      rowB.scoreFor += log.totalB; rowB.scoreAgainst += log.totalA;
-      if (log.winner === 'A') { rowA.wins++; rowB.losses++; rowA.points += LEAGUE_WIN_POINTS; }
-      else if (log.winner === 'B') { rowB.wins++; rowA.losses++; rowB.points += LEAGUE_WIN_POINTS; }
-      else { rowA.draws++; rowB.draws++; rowA.points += LEAGUE_DRAW_POINTS; rowB.points += LEAGUE_DRAW_POINTS; }
-      rowA.duels.push({ opp: b.id, seed, for: log.totalA, against: log.totalB, result: log.winner === 'A' ? 'W' : log.winner === 'B' ? 'L' : 'D' });
-      rowB.duels.push({ opp: a.id, seed, for: log.totalB, against: log.totalA, result: log.winner === 'B' ? 'W' : log.winner === 'A' ? 'L' : 'D' });
+      const { log } = leaguePairing(first, second, seed);
+      recordDuel(table.get(first.id), table.get(second.id), log, seed);
     }
   }
   const rows = [...table.values()].map((r) => ({
@@ -59,6 +81,12 @@ export function runRoundRobin(bots = BUILTIN_BOTS, seedBase = 20261222) {
   }));
   rows.sort((x, y) => y.points - x.points || y.scoreFor - x.scoreFor || x.name.localeCompare(y.name));
   return rows;
+}
+
+/** One line describing how an order's winner changed between versions. */
+function flipNote(winnerX, winnerY) {
+  const word = (w) => (w === 'A' ? 'won' : w === 'B' ? 'lost' : 'no one won');
+  return `v1 ${word(winnerX)} → v2 ${word(winnerY)}`;
 }
 
 /**
@@ -87,11 +115,20 @@ export function compareVersions(botX, botY, opponents, seeds) {
     totalY += scoreY;
     let resultX = 'D';
     let resultY = 'D';
-    if (logX.winner === 'A') { resultX = 'W'; winsX++; }
-    else if (logX.winner === 'B') { resultX = 'L'; }
-    else draws++;
-    if (logY.winner === 'A') { resultY = 'W'; winsY++; }
-    else if (logY.winner === 'B') { resultY = 'L'; }
+    if (logX.winner === 'A') {
+      resultX = 'W';
+      winsX++;
+    } else if (logX.winner === 'B') {
+      resultX = 'L';
+    } else {
+      draws++;
+    }
+    if (logY.winner === 'A') {
+      resultY = 'W';
+      winsY++;
+    } else if (logY.winner === 'B') {
+      resultY = 'L';
+    }
     perOpponent.push({
       opponent: opp.id, opponentName: opp.name, seed,
       scoreX, scoreY, diff: scoreY - scoreX, resultX, resultY,
@@ -111,18 +148,20 @@ export function compareVersions(botX, botY, opponents, seeds) {
           size: a.size, ceiling: a.ceiling, cost: a.cost,
           bidX: a.bidA, bidY: b.bidA, oppBidX: a.bidB, oppBidY: b.bidB,
           winnerX: a.winner, winnerY: b.winner,
-          note: `v1 ${a.winner === 'A' ? 'won' : a.winner === 'B' ? 'lost' : 'no one won'} → v2 ${b.winner === 'A' ? 'won' : b.winner === 'B' ? 'lost' : 'no one won'}`,
+          note: flipNote(a.winner, b.winner),
         });
       }
     }
   }
+  const verdict =
+    totalY > totalX ? `${botY.name} is stronger (+${totalY - totalX} pts)` :
+    totalX > totalY ? `${botX.name} is stronger (+${totalX - totalY} pts)` :
+    'Versions are tied on total score';
   return {
     botX: botX.name, botY: botY.name,
     perOpponent, changedOrders,
     winsX, winsY, draws, totalX, totalY,
     totalDiff: totalY - totalX,
-    verdict: totalY > totalX ? `${botY.name} is stronger (+${totalY - totalX} pts)` :
-      totalX > totalY ? `${botX.name} is stronger (+${totalX - totalY} pts)` :
-      'Versions are tied on total score',
+    verdict,
   };
 }

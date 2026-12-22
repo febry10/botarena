@@ -10,8 +10,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
+import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
@@ -20,12 +19,17 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+/** Copy the entry's files into the output directory. */
+function copyEntry(from: string, to: string): void {
+  mkdirSync(to, { recursive: true });
+  cpSync(join(from, 'game'), join(to, 'game'), { recursive: true });
+  mkdirSync(join(to, 'screenshots'), { recursive: true });
+  if (existsSync(join(from, 'screenshots'))) {
+    cpSync(join(from, 'screenshots'), join(to, 'screenshots'), { recursive: true });
+  }
 }
+
+copyEntry(here, out);
 
 // The scorer's own caps: only text_max_bytes shapes the bytes; the others
 // refuse an entry the scorer would refuse (more than 4 screenshots or one
@@ -34,10 +38,10 @@ if (existsSync(join(here, 'screenshots'))) {
 // 1000-entry cap, its screenshots/ and dossier.json).
 const caps: DossierCaps = {
   text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
   game_max_bytes: 50331648,
   game_path_max_bytes: 1000,
+  screenshots: { max: 4, max_bytes: 262144 },
 };
 try {
   writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
@@ -50,7 +54,157 @@ try {
   process.exitCode = 1;
 }
 
-// ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
+// ---- dossier refusals: this section mirrors the one in every make.fun game and app kit's main.ts ----
+
+/** Format a number with thousands separators (en-US). */
+const fmtNum = (v: number): string => v.toLocaleString('en-US');
+
+/** True when path exists and is a directory; false for anything else. */
+function isDir(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read a directory's entries (with types). On failure, note it in report
+ * and hand back an empty list so the caller can carry on.
+ */
+function readEntries(path: string, shown: string, report: string[]) {
+  try {
+    return readdirSync(path, { withFileTypes: true });
+  } catch {
+    report.push(`dossier: ${shown} cannot be read`);
+    return [];
+  }
+}
+
+/**
+ * Walk the game/app tree under dir, gathering every file, directory and
+ * over-long path. Refusals that surface mid-walk (unreadable directories,
+ * links or special files) go straight into report; the size and count
+ * refusals are returned for the caller to report afterwards, in the same
+ * order buildDossier would meet them.
+ */
+function walkGameTree(dir: string, root: 'game' | 'app', caps: DossierCaps, report: string[]) {
+  const capFor = (k: 'max_files' | 'max_bytes' | 'path_max_bytes'): number | undefined =>
+    (caps as unknown as Record<string, number | undefined>)[`${root}_${k}`];
+  const treeDir = join(dir, root);
+  const maxEntries = capFor('max_files') ?? Infinity;
+  const maxTreeBytes = capFor('max_bytes') ?? Infinity;
+  const maxPathBytes = capFor('path_max_bytes') ?? GAME_PATH_MAX_BYTES;
+  const files: { path: string; bytes: number }[] = [];
+  const directories: string[] = [];
+  const longPaths: string[] = [];
+  const under = new Map<string, number>();
+  let entries = 0;
+  const stack = [''];
+  while (stack.length > 0) {
+    const rel = stack.pop()!;
+    const shown = rel === '' ? `${root}/` : `${root}/${rel}/`;
+    const at = rel === '' ? treeDir : join(treeDir, rel);
+    for (const e of readEntries(at, shown, report)) {
+      const path = rel === '' ? e.name : `${rel}/${e.name}`;
+      const pathBytes = Buffer.byteLength(path);
+      if (pathBytes > maxPathBytes) {
+        longPaths.push(`dossier cap: ${root}/${path} is a path of ${fmtNum(pathBytes)} bytes (max ${fmtNum(maxPathBytes)})`);
+      }
+      entries++;
+      const top = path.split('/')[0]!;
+      const st = lstatSync(join(treeDir, path));
+      if (st.isDirectory()) {
+        directories.push(path);
+        stack.push(path);
+      } else if (st.isFile()) {
+        files.push({ path, bytes: st.size });
+      } else {
+        report.push(`dossier: ${root}/${path} is a symbolic link or special file (${root}/ holds plain files and directories only)`);
+      }
+      if (rel !== '') under.set(top, (under.get(top) ?? 0) + 1);
+    }
+  }
+  return { files, directories, longPaths, entries, under, maxEntries, maxTreeBytes, maxPathBytes };
+}
+
+/** Report the tree's size and count refusals, then the index.html refusals. */
+function reportTree(dir: string, root: 'game' | 'app', caps: DossierCaps, report: string[]): void {
+  const treeDir = join(dir, root);
+  if (!isDir(treeDir)) {
+    report.push(`dossier: ${root}/ is missing or not a directory (it is a directory of static files, its index.html at its root)`);
+    return;
+  }
+  const seen = walkGameTree(dir, root, caps, report);
+  report.push(...seen.longPaths.slice(0, 5));
+  if (seen.longPaths.length > 5) {
+    report.push(`dossier cap: ... and ${fmtNum(seen.longPaths.length - 5)} more paths under ${root}/ over ${fmtNum(seen.maxPathBytes)} bytes`);
+  }
+  if (seen.entries > seen.maxEntries) {
+    const most = [...seen.under].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([top, count]) => `${root}/${top}/ (${fmtNum(count)})`);
+    report.push(`dossier cap: ${root}/ has ${fmtNum(seen.entries)} files and directories (max ${fmtNum(seen.maxEntries)})${most.length > 0 ? `; the most in ${most.join(', ')}` : ''}`);
+  }
+  const total = seen.files.reduce((sum, f) => sum + f.bytes, 0);
+  if (total > seen.maxTreeBytes) {
+    const largest = [...seen.files].sort((a, b) => b.bytes - a.bytes).slice(0, 3).map((f) => `${root}/${f.path} (${fmtNum(f.bytes)} bytes)`);
+    report.push(`dossier cap: ${root}/'s files come to ${fmtNum(total)} bytes (max ${fmtNum(seen.maxTreeBytes)}); the largest: ${largest.join(', ')}`);
+  }
+  const index = seen.files.find((f) => f.path === 'index.html');
+  if (seen.directories.includes('index.html')) {
+    report.push(`dossier: ${root}/index.html is a directory, not the page`);
+  } else if (index === undefined) {
+    report.push(`dossier: ${root}/index.html is missing (the page a browser opens, at ${root}/'s root)`);
+  } else if (index.bytes > INDEX_HTML_MAX_BYTES) {
+    report.push(`dossier cap: ${root}/index.html is ${fmtNum(index.bytes)} bytes (max ${fmtNum(INDEX_HTML_MAX_BYTES)})`);
+  }
+}
+
+/** True when the first 8 bytes look like a PNG signature or a JPEG start. */
+function looksLikeImage(head: Buffer): boolean {
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  return head.equals(png) || (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff);
+}
+
+/** Report the screenshots/ refusals: missing, too many, too big, wrong type. */
+function reportShots(dir: string, caps: DossierCaps, report: string[]): void {
+  const shotsDir = join(dir, 'screenshots');
+  const maxShots = Math.min(caps.screenshots?.max ?? DOSSIER_MAX_IMAGES, DOSSIER_MAX_IMAGES);
+  const maxShotBytes = Math.min(caps.screenshots?.max_bytes ?? DOSSIER_MAX_BYTES, DOSSIER_MAX_BYTES);
+  if (!isDir(shotsDir)) {
+    report.push('dossier: screenshots/ is missing or not a directory (it holds your PNG or JPEG screenshots, the first by name the cover)');
+    return;
+  }
+  const shots = readEntries(shotsDir, 'screenshots/', report)
+    .filter((e) => e.isFile() && !e.name.startsWith('.'))
+    .map((e) => e.name)
+    .sort();
+  if (shots.length === 0) {
+    report.push('dossier: screenshots/ holds no image (the first by name is the cover)');
+  }
+  if (shots.length > maxShots) {
+    report.push(`dossier cap: screenshots/ has ${fmtNum(shots.length)} files (max ${fmtNum(maxShots)}): ${shots.join(', ')}`);
+  }
+  for (const name of shots) {
+    const path = join(shotsDir, name);
+    if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(name)) {
+      report.push(`dossier: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters, not starting with . or -`);
+    }
+    const bytes = lstatSync(path).size;
+    if (bytes > maxShotBytes) {
+      report.push(`dossier cap: screenshots/${name} is ${fmtNum(bytes)} bytes (max ${fmtNum(maxShotBytes)})`);
+    }
+    const head = Buffer.alloc(8);
+    const fd = openSync(path, 'r');
+    try {
+      readSync(fd, head, 0, 8, 0);
+    } finally {
+      closeSync(fd);
+    }
+    if (!looksLikeImage(head)) {
+      report.push(`dossier: screenshots/${name} is neither a PNG nor a JPEG (screenshots/ holds only the images: keep a file such as shots.json beside it)`);
+    }
+  }
+}
 
 /**
  * Every refusal buildDossier would make of `dir` under `caps`, one line each,
@@ -61,102 +215,10 @@ try {
  */
 function dossierRefusals(dir: string, root: 'game' | 'app', caps: DossierCaps): string[] {
   const found: string[] = [];
-  const n = (v: number): string => v.toLocaleString('en-US');
-  const cap = (k: 'max_files' | 'max_bytes' | 'path_max_bytes'): number | undefined => (caps as unknown as Record<string, number | undefined>)[`${root}_${k}`];
-  const isDirectory = (path: string): boolean => {
-    try {
-      return lstatSync(path).isDirectory();
-    } catch {
-      return false;
-    }
-  };
-  const listing = (path: string, shown: string) => {
-    try {
-      return readdirSync(path, { withFileTypes: true });
-    } catch {
-      found.push(`dossier: ${shown} cannot be read`);
-      return [];
-    }
-  };
-
   // The tree, walked as buildDossier walks it: every file, directory and link is an entry, and the files' sizes are summed.
-  const treeDir = join(dir, root);
-  const maxEntries = cap('max_files') ?? Infinity;
-  const maxTreeBytes = cap('max_bytes') ?? Infinity;
-  const maxPathBytes = cap('path_max_bytes') ?? GAME_PATH_MAX_BYTES;
-  if (!isDirectory(treeDir)) found.push(`dossier: ${root}/ is missing or not a directory (it is a directory of static files, its index.html at its root)`);
-  else {
-    const files: { path: string; bytes: number }[] = [];
-    const directories: string[] = [];
-    const longPaths: string[] = [];
-    // The entries in each directory at the tree's root, at any depth: where a count over the cap comes from.
-    const under = new Map<string, number>();
-    let entries = 0;
-    const stack = [''];
-    while (stack.length > 0) {
-      const rel = stack.pop()!;
-      for (const e of listing(rel === '' ? treeDir : join(treeDir, rel), rel === '' ? `${root}/` : `${root}/${rel}/`)) {
-        const path = rel === '' ? e.name : `${rel}/${e.name}`;
-        const pathBytes = Buffer.byteLength(path);
-        if (pathBytes > maxPathBytes) longPaths.push(`dossier cap: ${root}/${path} is a path of ${n(pathBytes)} bytes (max ${n(maxPathBytes)})`);
-        entries++;
-        const top = path.split('/')[0]!;
-        const st = lstatSync(join(treeDir, path));
-        if (st.isDirectory()) {
-          directories.push(path);
-          stack.push(path);
-        } else if (st.isFile()) files.push({ path, bytes: st.size });
-        else found.push(`dossier: ${root}/${path} is a symbolic link or special file (${root}/ holds plain files and directories only)`);
-        if (rel !== '') under.set(top, (under.get(top) ?? 0) + 1);
-      }
-    }
-    found.push(...longPaths.slice(0, 5));
-    if (longPaths.length > 5) found.push(`dossier cap: ... and ${n(longPaths.length - 5)} more paths under ${root}/ over ${n(maxPathBytes)} bytes`);
-    if (entries > maxEntries) {
-      const most = [...under].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([top, count]) => `${root}/${top}/ (${n(count)})`);
-      found.push(`dossier cap: ${root}/ has ${n(entries)} files and directories (max ${n(maxEntries)})${most.length > 0 ? `; the most in ${most.join(', ')}` : ''}`);
-    }
-    const total = files.reduce((sum, f) => sum + f.bytes, 0);
-    if (total > maxTreeBytes) {
-      const largest = [...files].sort((a, b) => b.bytes - a.bytes).slice(0, 3).map((f) => `${root}/${f.path} (${n(f.bytes)} bytes)`);
-      found.push(`dossier cap: ${root}/'s files come to ${n(total)} bytes (max ${n(maxTreeBytes)}); the largest: ${largest.join(', ')}`);
-    }
-    const index = files.find((f) => f.path === 'index.html');
-    if (directories.includes('index.html')) found.push(`dossier: ${root}/index.html is a directory, not the page`);
-    else if (index === undefined) found.push(`dossier: ${root}/index.html is missing (the page a browser opens, at ${root}/'s root)`);
-    else if (index.bytes > INDEX_HTML_MAX_BYTES) found.push(`dossier cap: ${root}/index.html is ${n(index.bytes)} bytes (max ${n(INDEX_HTML_MAX_BYTES)})`);
-  }
-
+  reportTree(dir, root, caps, found);
   // screenshots/: its plain files whose names do not start with '.', in name order, as buildDossier reads them.
-  const shotsDir = join(dir, 'screenshots');
-  const maxShots = Math.min(caps.screenshots?.max ?? DOSSIER_MAX_IMAGES, DOSSIER_MAX_IMAGES);
-  const maxShotBytes = Math.min(caps.screenshots?.max_bytes ?? DOSSIER_MAX_BYTES, DOSSIER_MAX_BYTES);
-  if (!isDirectory(shotsDir)) found.push('dossier: screenshots/ is missing or not a directory (it holds your PNG or JPEG screenshots, the first by name the cover)');
-  else {
-    const shots = listing(shotsDir, 'screenshots/')
-      .filter((e) => e.isFile() && !e.name.startsWith('.'))
-      .map((e) => e.name)
-      .sort();
-    if (shots.length === 0) found.push('dossier: screenshots/ holds no image (the first by name is the cover)');
-    if (shots.length > maxShots) found.push(`dossier cap: screenshots/ has ${n(shots.length)} files (max ${n(maxShots)}): ${shots.join(', ')}`);
-    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    for (const name of shots) {
-      const path = join(shotsDir, name);
-      if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(name)) found.push(`dossier: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters, not starting with . or -`);
-      const bytes = lstatSync(path).size;
-      if (bytes > maxShotBytes) found.push(`dossier cap: screenshots/${name} is ${n(bytes)} bytes (max ${n(maxShotBytes)})`);
-      const head = Buffer.alloc(8);
-      const fd = openSync(path, 'r');
-      try {
-        readSync(fd, head, 0, 8, 0);
-      } finally {
-        closeSync(fd);
-      }
-      if (!head.equals(png) && !(head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff)) {
-        found.push(`dossier: screenshots/${name} is neither a PNG nor a JPEG (screenshots/ holds only the images: keep a file such as shots.json beside it)`);
-      }
-    }
-  }
+  reportShots(dir, caps, found);
   return found;
 }
 
